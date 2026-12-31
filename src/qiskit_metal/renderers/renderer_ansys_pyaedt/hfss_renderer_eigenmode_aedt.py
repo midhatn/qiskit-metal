@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import inspect
 from typing import List, Tuple, Union
 
-import numpy as np
 import pandas as pd
 
 # pyEPR is an opt-in dep; the friendly error propagates via
@@ -14,8 +12,11 @@ try:
 except ImportError:  # pragma: no cover — exercised on lite installs
     epr = None
 
-from qiskit_metal import Dict
+from qiskit_metal import Dict, config
 from qiskit_metal.renderers.renderer_ansys_pyaedt.hfss_renderer_aedt import QHFSSPyaedt
+
+if not config.is_building_docs():
+    from qiskit_metal.toolbox_python.utility_functions import get_clean_name
 
 
 class QHFSSEigenmodePyaedt(QHFSSPyaedt):
@@ -279,6 +280,26 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
 
         self.add_mesh()
 
+        # pyEPR reads Lj and Cj from these. They must exist before the solve: HFSS
+        # finds a solution by the values of all design variables.
+        junctions = self.path_poly_and_junction_with_valid_comps.dropna(
+            subset=["aedt_hfss_inductance"]
+        )
+        if self.qcomp_ids:  # with box_plus_buffer=False the table has all components
+            junctions = junctions[junctions["component"].isin(self.qcomp_ids)]
+        rendered = [
+            self.should_render_junction(row, port_list, jj_to_port, ignored_jjs)
+            for _, row in junctions.iterrows()
+        ]
+        self.epr_junctions = junctions[rendered].reset_index(drop=True)
+        for i, row in self.epr_junctions.iterrows():
+            self.set_variable(
+                f"Lj_{i}", f"{float(row['aedt_hfss_inductance']) * 1e9}nH"
+            )
+            self.set_variable(
+                f"Cj_{i}", f"{float(row['aedt_hfss_capacitance']) * 1e15}fF"
+            )
+
         return
 
     def add_mesh(self):
@@ -309,7 +330,7 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
                 self.design._components[qgeom["component"]].name,
                 qgeom["name"],
             )
-            if search_junction in ignored_jjs:
+            if search_junction in map(tuple, ignored_jjs):
                 return False
 
         return True
@@ -332,8 +353,16 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
         """Run EPR analysis and return the results dict.
 
         Defaults to pyEPR's pure-gRPC :class:`pyEPR.PyaedtDistributedAnalysis`
-        when available (avoiding Windows COM dependencies); pass
-        ``use_pyaedt=False`` to force the legacy COM ``ProjectInfo`` path.
+        (avoiding Windows COM dependencies); pass ``use_pyaedt=False`` to force
+        the legacy COM path. Both give the same results for the same setup and
+        variation. COM uses the first setup of the active design and all its
+        solved variations: ``setup_name``, ``aedt_version``, ``variation`` and
+        ``student_version`` are for gRPC only.
+
+        pyEPR reads each junction's inductance from the design variable ``Lj_i``
+        that ``render_design()`` creates. The junction in the HFSS model keeps
+        the value it was rendered with, so do not change ``Lj_i``: change the
+        component option, then render and solve again.
 
         Interpreting results:
         - ``f_0`` [MHz]: Eigenmode frequencies from HFSS (linear).
@@ -348,8 +377,8 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
             fock_trunc: Fock truncation (defaults to ``default_pyepr_options``).
             numeric: Use numerical diagonalization (defaults to ``default_pyepr_options``).
             print_result: Print results (defaults to ``default_pyepr_options``).
-            use_pyaedt: Use pyEPR's gRPC ``PyaedtDistributedAnalysis`` backend
-                when available. Defaults to ``True``.
+            use_pyaedt: Use pyEPR's gRPC ``PyaedtDistributedAnalysis`` backend.
+                Defaults to ``True``.
             setup_name: HFSS eigenmode setup name to extract fields from.
                 Defaults to the last setup added/analyzed, the first setup on
                 ``current_app``, or ``default_setup.name``.
@@ -358,20 +387,15 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
             variation: HFSS variation string passed to
                 ``PyaedtDistributedAnalysis.do_EPR_analysis`` (default ``""``).
             modes: Optional list of 0-based mode indices to extract.
-            student_version: Whether to target AEDT Student Edition. Forwarded
-                when the installed ``pyEPR`` supports ``student_version``.
+            student_version: Whether to target AEDT Student Edition.
 
         Returns:
-            dict: ``self.epr_quantum_analysis.data`` when ``QuantumAnalysis.from_arrays``
-            is available (or on the COM path), otherwise a ``Dict`` containing
-            ``f_0`` (MHz), ``f_ND`` (MHz), ``chi_ND`` (MHz), ``Pm``, ``Sm``,
-            ``Ljs``, ``junction_names``, and ``modes`` computed via
-            ``PyaedtDistributedAnalysis.analyze()``.
+            dict: ``self.epr_quantum_analysis.data``
         """
         if epr is None:
             raise ImportError(
                 "run_epr requires pyEPR-quantum. Install with: "
-                "pip install 'quantum-metal[epr]'"
+                "pip install 'quantum-metal[ansys]'"
             )
         if cos_trunc is None:
             cos_trunc = self.default_pyepr_options.hamiltonian.cos_trunc
@@ -385,7 +409,7 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
         # Sets ANSYS to project associated with self.design
         self.activate_user_project_design()
 
-        if use_pyaedt and hasattr(epr, "PyaedtDistributedAnalysis"):
+        if use_pyaedt:
             app = getattr(self, "current_app", None)
             self.pinfo = epr.ProjectInfo(do_connect=False)
             self.pinfo.project_path = str(
@@ -414,98 +438,31 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
             self.setup_jjs_for_epr()
             self.setup_dielectric_for_epr(dielectric_layers)
 
-            ver = str(
-                aedt_version or getattr(app, "aedt_version_id", None) or "2026.1"
+            ver = str(aedt_version or getattr(app, "aedt_version_id", None) or "2026.1")
+            if student_version is None:
+                student_version = getattr(
+                    app, "student_version", False
+                ) or self._options.get("student_version", False)
+            da = epr.PyaedtDistributedAnalysis(
+                self.pinfo, aedt_version=ver, student_version=bool(student_version)
             )
-            init_kwargs = {"aedt_version": ver}
-            da_cls = epr.PyaedtDistributedAnalysis
-            init_params = inspect.signature(da_cls.__init__).parameters
-            if "student_version" in init_params:
-                if student_version is None:
-                    use_student = bool(
-                        getattr(app, "student_version", False)
-                        or self._options.get("student_version", False)
-                    )
-                else:
-                    use_student = bool(student_version)
-                init_kwargs["student_version"] = use_student
-
-            da = da_cls(self.pinfo, **init_kwargs)
             if app is not None:
                 da._hfss = app
             self.epr_distributed_analysis = da
             da.do_EPR_analysis(variation=variation, modes=modes)
+        else:
+            # Legacy COM path
+            self.pinfo = epr.ProjectInfo()
 
-            freqs_ghz = np.asarray(da.freqs_GHz, dtype=float)
-            ljs_h = np.asarray(da.Ljs, dtype=float)
-            pj = np.asarray(da.PJ, dtype=float)
-            sj = np.asarray(da.SJ, dtype=float)
-            jnames = list(getattr(da, "junction_names", []) or [])
+            # Tells pyEPR where Josephson Junctions are located in ANSYS
+            self.setup_jjs_for_epr()
 
-            from_arrays = getattr(
-                getattr(epr, "QuantumAnalysis", None), "from_arrays", None
-            )
-            if from_arrays is not None:
-                cjs_f = [
-                    float(self.pinfo.junctions[jn].get("Cj_farads", 0.0) or 0.0)
-                    for jn in jnames
-                    if jn in self.pinfo.junctions
-                ]
-                qa = from_arrays(
-                    freqs_GHz=freqs_ghz,
-                    Ljs_H=ljs_h,
-                    p_signed=pj * sj,
-                    Cjs_F=cjs_f if len(cjs_f) == len(jnames) else None,
-                    junction_names=jnames,
-                    do_print_info=print_result,
-                )
-                self.epr_quantum_analysis = qa
-                qa.analyze_all_variations(
-                    cos_trunc=cos_trunc,
-                    fock_trunc=fock_trunc,
-                    print_result=print_result,
-                )
-                if print_result:
-                    qa.report_results(numeric=numeric)
-                return qa.data
+            # Tells pyEPR which components have dissipative elements
+            self.setup_dielectric_for_epr(dielectric_layers)
 
-            # pyEPR 1.0.x path without QuantumAnalysis.from_arrays: use
-            # PyaedtDistributedAnalysis.analyze() directly (no COM, no temp files).
-            self.epr_quantum_analysis = None
-            f_nd_hz, chi_nd_mhz = da.analyze(
-                cos_trunc=cos_trunc, fock_trunc=fock_trunc
-            )
-            result = Dict(
-                f_0=freqs_ghz * 1e3,  # MHz
-                f_ND=np.asarray(f_nd_hz, dtype=float) * 1e-6,  # MHz
-                chi_ND=np.asarray(chi_nd_mhz, dtype=float),  # MHz
-                Pm=pj,
-                Sm=sj,
-                Ljs=ljs_h,
-                junction_names=jnames,
-                modes=list(da.results.get("modes", range(len(freqs_ghz)))),
-            )
-            if print_result:
-                self.logger.info(
-                    "PyAEDT gRPC EPR results: f_0 (MHz)=%s, f_ND (MHz)=%s, chi_ND (MHz)=\n%s",
-                    result.f_0,
-                    result.f_ND,
-                    result.chi_ND,
-                )
-            return result
-
-        # Legacy COM path (use_pyaedt=False or older pyEPR without gRPC support)
-        self.pinfo = epr.ProjectInfo()
-
-        # Tells pyEPR where Josephson Junctions are located in ANSYS
-        self.setup_jjs_for_epr()
-
-        # Tells pyEPR which components have dissipative elements
-        self.setup_dielectric_for_epr(dielectric_layers)
-
-        # Executes the EPR analysis
-        self.epr_distributed_analysis = epr.DistributedAnalysis(self.pinfo)
-        self.epr_distributed_analysis.do_EPR_analysis()
+            # Executes the EPR analysis
+            self.epr_distributed_analysis = epr.DistributedAnalysis(self.pinfo)
+            self.epr_distributed_analysis.do_EPR_analysis(modes=modes)
 
         # Find observable quantities from energy-participation ratios
         self.epr_spectrum_analysis(
@@ -517,7 +474,8 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
             self.epr_quantum_analysis.report_results(numeric=numeric)
 
         # Release ANSYS from pyEPR script
-        self.pinfo.disconnect()
+        if not use_pyaedt:
+            self.pinfo.disconnect()
 
         return self.epr_quantum_analysis.data
 
@@ -525,16 +483,10 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
         """
         Finds all names, inductances, and capacitances of Josephson Junctions rendered into ANSYS.
         """
-        # Get all josephson junctions from rendered components table
-        geom_table = self.path_poly_and_junction_with_valid_comps
-        all_jjs = geom_table.loc[geom_table["name"].str.contains("rect_jj")]
-        all_jjs = all_jjs.reset_index(drop=True)
-
-        for i, row in all_jjs.iterrows():
+        for i, row in self.epr_junctions.iterrows():
             ### Parsing Data ###
             component = str(row["component"])
-            name = str(row["name"])
-            inductance = float(row["aedt_hfss_inductance"])  # Lj in Henries
+            name = get_clean_name(row["name"])
             capacitance = float(row["aedt_hfss_capacitance"])  # Cj in Farads
 
             # Get ANSYS > Model > Sheet corresponding to JJs
@@ -544,20 +496,13 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
             line_name = "JJ_Lj_" + component + "_" + name + "_"
 
             ### Appending data ###
-            # Add global Lj and Cj variables to ANSYS (for EPR analysis)
-            ansys_Lj_name = f"Lj_{i}"
-            ansys_Cj_name = f"Cj_{i}"
-
-            self.set_variable(ansys_Lj_name, str(inductance * 1e9) + "nH")
-            self.set_variable(ansys_Cj_name, str(capacitance * 1e15) + "fF")
-
             # Append data in pyEPR.ProjectInfo.junctions data format
             junction_dict = {
-                "Lj_variable": ansys_Lj_name,
+                "Lj_variable": f"Lj_{i}",
                 "rect": rect_name,
                 "line": line_name,
                 "length": epr.parse_units("100um"),
-                "Cj_variable": ansys_Cj_name,
+                "Cj_variable": f"Cj_{i}",
                 "Cj_farads": capacitance,
             }
 
@@ -634,9 +579,11 @@ class QHFSSEigenmodePyaedt(QHFSSPyaedt):
         if print_result is None:
             print_result = self.default_pyepr_options.print_result
 
-        self.epr_quantum_analysis = epr.QuantumAnalysis(
-            self.epr_distributed_analysis.data_filename
-        )
+        da = self.epr_distributed_analysis
+        if hasattr(da, "to_quantum_analysis"):  # gRPC
+            self.epr_quantum_analysis = da.to_quantum_analysis()
+        else:
+            self.epr_quantum_analysis = epr.QuantumAnalysis(da.data_filename)
         self.epr_quantum_analysis.analyze_all_variations(
             cos_trunc=cos_trunc, fock_trunc=fock_trunc, print_result=print_result
         )
